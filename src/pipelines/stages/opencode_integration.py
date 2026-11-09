@@ -462,7 +462,7 @@ class BaseOpencodeStage(Stage):
         env = os.environ.copy()
         # OpenCode prefers PWD over the process cwd when resolving its workspace.
         # subprocess does not update an inherited PWD when cwd= is supplied, so
-        # keep both values aligned and pass --dir as a second explicit guard.
+        # keep both values aligned (OpenCode v2 no longer accepts --dir).
         env["PWD"] = repo_dir
         if OPENCODE_CONFIG_PATH.exists():
             env.setdefault("OPENCODE_CONFIG", str(OPENCODE_CONFIG_PATH))
@@ -470,13 +470,13 @@ class BaseOpencodeStage(Stage):
         args = opencode_command_args(
             "run",
             "--auto",
-            "--dir",
-            repo_dir,
+            # A private server inherits this job's config and streams its logs.
+            "--standalone",
             "--format",
             "json",
             "--print-logs",
             "--log-level",
-            "DEBUG",
+            "debug",
             "--model",
             self.model,
             "--agent",
@@ -729,7 +729,10 @@ class OpencodePreparationStage(BaseOpencodeStage):
         agent: str | None = None,
         enabled: bool = True,
     ):
-        super().__init__(model=model, agent=agent or "gitlab-prepare")
+        super().__init__(
+            model=model or "zai-coding-plan/glm-5.3-flash",
+            agent=agent or "gitlab-prepare",
+        )
         self.enabled = enabled
 
     def _execute(self, context: PipelineContext) -> StageResult:

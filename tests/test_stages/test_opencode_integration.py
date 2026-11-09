@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from src.pipelines.base import PipelineContext
@@ -66,10 +67,13 @@ def test_opencode_integration_uses_question_and_issue_context(monkeypatch, tmp_p
             "Base the answer on the local repository and the provided GitLab context file.",
         ]
     )
-    assert captured["env"]["OPENCODE_CONFIG"].endswith("/GitBard/opencode.json")
+    assert Path(captured["env"]["OPENCODE_CONFIG"]) == (
+        Path(__file__).resolve().parents[2] / "opencode.json"
+    )
     assert captured["env"]["PWD"] == str(tmp_path)
     assert "--auto" in captured["args"]
-    assert captured["args"][captured["args"].index("--dir") + 1] == str(tmp_path)
+    assert "--dir" not in captured["args"]
+    assert "--standalone" in captured["args"]
     assert context.agent_result is not None
     assert context.agent_result.content == "Answer ready"
     assert (tmp_path / "opencode_events.jsonl").exists()
@@ -248,7 +252,7 @@ def test_opencode_integration_uses_env_model_and_agent(monkeypatch, tmp_path):
     assert stage.agent_source == "env"
     assert captured["args"][0] == "opencode-safe"
     assert "--print-logs" in captured["args"]
-    assert captured["args"][captured["args"].index("--log-level") + 1] == "DEBUG"
+    assert captured["args"][captured["args"].index("--log-level") + 1] == "debug"
     assert (
         captured["args"][captured["args"].index("--model") + 1] == "openai/gpt-4.1-mini"
     )
@@ -459,7 +463,9 @@ def test_opencode_integration_uses_review_prompt_and_agent(monkeypatch, tmp_path
             "Base the answer on the local repository and the provided GitLab context file.",
         ]
     )
-    assert captured["env"]["OPENCODE_CONFIG"].endswith("/GitBard/opencode.json")
+    assert Path(captured["env"]["OPENCODE_CONFIG"]) == (
+        Path(__file__).resolve().parents[2] / "opencode.json"
+    )
 
 
 def test_opencode_integration_strips_mention_for_review_request(monkeypatch, tmp_path):
