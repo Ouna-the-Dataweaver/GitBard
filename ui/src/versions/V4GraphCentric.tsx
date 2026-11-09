@@ -312,7 +312,6 @@ const SECTION_META: Record<
 };
 
 const PRESET_ICON: Record<string, React.FC<IconProps>> = {
-  ask: IconPipeline,
   review: IconChat,
   deep_review: IconChat,
 };

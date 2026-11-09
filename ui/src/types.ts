@@ -2,7 +2,7 @@ export type TriggerType = "slash_command" | "mention";
 
 export type Scope = "issue" | "merge_request" | "both";
 
-export type PipelinePreset = "review" | "ask" | "deep_review";
+export type PipelinePreset = "review" | "deep_review";
 
 export interface PipelineSummary {
   id: string;

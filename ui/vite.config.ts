@@ -8,6 +8,10 @@ export default defineConfig({
     host: "0.0.0.0",
     port: 5173,
     proxy: {
+      "/api/reviews": {
+        target: "http://localhost:8585",
+        changeOrigin: true,
+      },
       "/api/admin": {
         target: "http://localhost:8585",
         changeOrigin: true,

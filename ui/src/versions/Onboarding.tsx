@@ -125,7 +125,7 @@ export default function Onboarding() {
               <CodeBlock>{`1. Add @nid-bugbard to the project
 2. Create a project webhook
 3. Select Comments events
-4. Test with /oc_ask or /oc_review
+4. Test with /oc_deepreview
 5. Enable repo hook only if needed`}</CodeBlock>
             </div>
           </section>
@@ -180,10 +180,8 @@ export default function Onboarding() {
                 Built-in commands are detected anywhere in an issue or merge request comment. Use the command that matches the project workflow, or configure a custom command in Pipeline Admin.
               </p>
               <div className="v4-onboarding-commands">
-                <span>/oc_review</span>
-                <span>/oc_ask</span>
+                <span>/review</span>
                 <span>/oc_deepreview</span>
-                <span>@nid-bugbard</span>
               </div>
             </GuideCard>
 
@@ -205,13 +203,10 @@ npm test -- --runInBand`}</CodeBlock>
                 <p>Verify from the target project with a real issue or merge request comment.</p>
               </div>
               <CodeBlock>{`# In a GitLab MR comment
-/oc_ask summarize this merge request
+/oc_deepreview review this merge request
 
-# For a review pipeline
-/oc_review
-
-# For a mention-triggered review
-@nid-bugbard`}</CodeBlock>
+# For the new review workflow
+/review`}</CodeBlock>
             </GuideCard>
           </section>
         </div>
