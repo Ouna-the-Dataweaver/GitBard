@@ -158,7 +158,7 @@ cd ui
 npm run build
 ```
 
-GitLab CI runs both checks. Backend tests cover command migration, pinned policy, wrong-account refusal, credential isolation, queue recovery and deduplication, bounded processes, canonical diff consistency, structured verification and complete fake-GitLab review runs (including stale heads, failed publishing and modified checkouts). They do not call a real model or post live comments.
+Backend tests cover command migration, pinned policy, wrong-account refusal, credential isolation, queue recovery and deduplication, bounded processes, canonical diff consistency, structured verification and complete fake-GitLab review runs (including stale heads, failed publishing and modified checkouts). They do not call a real model or post live comments.
 
 The reviewer regressions also cover base-side deletions/renames, rejected claims in the public narrative, and token redaction before database persistence and API exposure. An optional installed-OpenCode test uses a local scripted provider to check actual tool availability and nested-instruction isolation, with no real model call:
 
