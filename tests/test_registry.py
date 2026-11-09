@@ -1,13 +1,6 @@
 from src.pipelines.registry import contains_user_mention, detect_command
 
 
-def test_detect_command_returns_matching_command():
-    command = detect_command("please run /oc_review on this change")
-
-    assert command is not None
-    assert command.name == "oc_review"
-
-
 def test_detect_command_returns_deepreview_command():
     command = detect_command("please run /oc_deepreview on this change")
 
@@ -16,6 +9,8 @@ def test_detect_command_returns_deepreview_command():
 
 
 def test_detect_command_ignores_removed_commands():
+    assert detect_command("please run /oc_ask") is None
+    assert detect_command("please run /oc_review") is None
     assert detect_command("please run /oc_test") is None
     assert detect_command("please run /oc_deeptest") is None
 

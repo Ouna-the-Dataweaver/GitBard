@@ -1,15 +1,11 @@
 import re
 from typing import Optional, List
 from .commands.base import Command
-from .commands.oc_review import ReviewCommand
-from .commands.oc_ask import AskCommand
 from .commands.oc_deepreview import DeepReviewCommand
 from .base import Pipeline
 
 
 COMMANDS: List[Command] = [
-    ReviewCommand(),
-    AskCommand(),
     DeepReviewCommand(),
 ]
 

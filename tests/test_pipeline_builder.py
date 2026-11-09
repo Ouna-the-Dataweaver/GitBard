@@ -26,7 +26,6 @@ def test_builder_exposes_current_building_blocks():
     )
     assert supported_presets() == (
         "review",
-        "ask",
         "deep_review",
     )
 

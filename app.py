@@ -1,20 +1,22 @@
 import logging
 import os
+import hmac
+import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.gitlab_api import (
-    extract_noteable_iid,
     is_self_authored_note,
-    post_gitlab_note,
 )
 from src.admin_api import router as admin_router
-from src.pipelines.commands.oc_review import ReviewCommand
-from src.pipelines.registry import contains_user_mention, detect_command
+from src.pipelines.registry import detect_command
+from src.review.api import admin_access, router as review_router
+from src.review.service import ReviewService
 
 load_dotenv()
 
@@ -23,10 +25,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+@asynccontextmanager
+async def lifespan(app):
+    reviews = ReviewService(Path(os.getenv("GITBARD_STATE_DIR", str(Path(__file__).resolve().parent / ".gitbard-data"))))
+    app.state.reviews = reviews
+    reviews.start()
+    try:
+        yield
+    finally:
+        reviews.stop()
+
+
 app = FastAPI(
     title="GitLab AI Code Reviewer",
     description="Webhook service for AI-powered code review on GitLab MRs",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 GITLAB_URL = os.getenv("GITLAB_URL", "https://gitlab.example.com")
@@ -38,7 +52,8 @@ BASE_DIR = Path(__file__).resolve().parent
 UI_DIST_DIR = BASE_DIR / "ui" / "dist"
 UI_ASSETS_DIR = UI_DIST_DIR / "assets"
 
-app.include_router(admin_router)
+app.include_router(admin_router, dependencies=[Depends(admin_access)])
+app.include_router(review_router)
 
 if UI_ASSETS_DIR.exists():
     app.mount("/admin/assets", StaticFiles(directory=str(UI_ASSETS_DIR)), name="admin-assets")
@@ -67,14 +82,6 @@ def _webhook_log_fields(request: Request, payload: dict) -> dict[str, object]:
         "note_id": attrs.get("id"),
         "note_preview": _preview_text(str(attrs.get("note") or "")),
     }
-
-
-def build_mention_reply(bot_username: str) -> str:
-    mention = f"@{bot_username}" if bot_username else "the bot"
-    return (
-        f"Ping received. Mention delivery works and I saw {mention}.\n\n"
-        "Context-aware answers are not wired yet, but the webhook can already reply to mentions."
-    )
 
 
 async def _run_detected_command(
@@ -124,38 +131,6 @@ async def _run_detected_command(
         result.error,
     )
     return JSONResponse({"status": "error", "error": str(result.error)}, status_code=500)
-
-
-def _post_mention_reply(payload: dict) -> JSONResponse:
-    project_id = payload.get("project", {}).get("id")
-    noteable_type = payload.get("object_attributes", {}).get("noteable_type")
-    noteable_iid = extract_noteable_iid(payload)
-    note_response = post_gitlab_note(
-        project_id,
-        noteable_type,
-        noteable_iid,
-        build_mention_reply(GITLAB_USER),
-        project=payload.get("project"),
-    )
-    if note_response:
-        return JSONResponse({"status": "completed", "trigger": "mention"})
-
-    return JSONResponse(
-        {"status": "error", "message": "Failed to post mention reply"},
-        status_code=502,
-    )
-
-
-async def _run_mention_review(payload: dict) -> JSONResponse:
-    mention = f"@{GITLAB_USER}" if GITLAB_USER else "@bot"
-    review_command = ReviewCommand()
-    return await _run_detected_command(
-        payload,
-        review_command.name,
-        review_command,
-        trigger_text=mention,
-        display_trigger=review_command.trigger_pattern,
-    )
 
 
 def _admin_fallback_html() -> str:
@@ -238,6 +213,9 @@ async def health_check():
 async def gitlab_webhook(request: Request):
     """Receive GitLab webhook events - async, then triggers sync pipeline"""
     try:
+        secret = os.getenv("WEBHOOK_SECRET", "")
+        if secret and not hmac.compare_digest(request.headers.get("x-gitlab-token", ""), secret):
+            return JSONResponse({"status": "unauthorized"}, status_code=401)
         logger.info(
             "GitLab webhook request arrived path=%s gitlab_event=%s has_gitlab_token=%s content_type=%s",
             request.url.path,
@@ -246,6 +224,8 @@ async def gitlab_webhook(request: Request):
             request.headers.get("content-type", ""),
         )
         payload = await request.json()
+        if not isinstance(payload, dict):
+            return JSONResponse({"status": "invalid_payload"}, status_code=400)
         log_fields = _webhook_log_fields(request, payload)
         logger.info("GitLab webhook received: %s", log_fields)
 
@@ -260,7 +240,7 @@ async def gitlab_webhook(request: Request):
             return JSONResponse({"status": "ignored"})
 
         note = payload.get("object_attributes", {}).get("note", "")
-        if is_self_authored_note(payload, GITLAB_USER):
+        if is_self_authored_note(payload, GITLAB_USER) or is_self_authored_note(payload, os.getenv("GITBARD_BOT_USER", "ais-bugbard")):
             logger.info(
                 "Ignoring webhook note: self-authored user=%s project_id=%s noteable_type=%s note_preview=%r",
                 GITLAB_USER,
@@ -269,6 +249,32 @@ async def gitlab_webhook(request: Request):
                 log_fields["note_preview"],
             )
             return JSONResponse({"status": "ignored", "reason": "self_note"})
+
+        # New and legacy reviewers are deliberately independent during migration.
+        # Require the new trigger at the start of a line; quoted/code examples do not run.
+        outside_fence = []
+        fenced = False
+        for line in note.splitlines():
+            if line.lstrip().startswith(("```", "~~~")):
+                fenced = not fenced
+            elif not fenced:
+                outside_fence.append(line)
+        if any(re.match(r"^\s*/review(?:\s|$)", line) for line in outside_fence):
+            attrs = payload.get("object_attributes", {})
+            if attrs.get("noteable_type") != "MergeRequest":
+                return JSONResponse({"status": "ignored", "reason": "review_requires_merge_request"})
+            if attrs.get("action") not in {None, "create", "update"}:
+                return JSONResponse({"status": "ignored", "reason": "unsupported_note_action"})
+            manager = getattr(request.app.state, "reviews", None)
+            if manager is None:
+                return JSONResponse({"status": "unavailable", "error": "Review worker is not running"}, status_code=503)
+            try:
+                run, created = manager.submit(payload)
+            except OverflowError as exc:
+                return JSONResponse({"status": "busy", "error": str(exc)}, status_code=429)
+            except (ValueError, KeyError, TypeError) as exc:
+                return JSONResponse({"status": "rejected", "error": str(exc)}, status_code=400 if os.getenv("GITBARD_GITLAB_TOKEN") else 503)
+            return JSONResponse({"status": "queued" if created else "duplicate", "command": "review", "run_id": run["id"], "url": f"/api/reviews/{run['id']}"}, status_code=202)
 
         command = detect_command(note)
         if command:
@@ -281,19 +287,6 @@ async def gitlab_webhook(request: Request):
                 log_fields["note_preview"],
             )
             return await _run_detected_command(payload, command.name, command)
-
-        if contains_user_mention(note, GITLAB_USER):
-            noteable_type = payload.get("object_attributes", {}).get("noteable_type")
-            logger.info(
-                "Detected bot mention user=@%s project_id=%s noteable_type=%s note_preview=%r",
-                GITLAB_USER,
-                log_fields["project_id"],
-                noteable_type,
-                log_fields["note_preview"],
-            )
-            if noteable_type == "MergeRequest":
-                return await _run_mention_review(payload)
-            return _post_mention_reply(payload)
 
         logger.info(
             "Ignoring webhook note: no supported trigger project_id=%s noteable_type=%s configured_user=@%s note_preview=%r",

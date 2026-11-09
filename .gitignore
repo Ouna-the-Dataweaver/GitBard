@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 .gitbard_admin_settings.json
+.gitbard-data/
 
 # Python
 .uv/

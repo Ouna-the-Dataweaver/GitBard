@@ -282,7 +282,6 @@ COMMON_OPENCODE_STAGE_IDS = (
 
 PIPELINE_PRESET_STAGE_IDS: dict[str, tuple[str, ...]] = {
     "review": COMMON_OPENCODE_STAGE_IDS,
-    "ask": COMMON_OPENCODE_STAGE_IDS,
     "deep_review": (
         "HookResolverStage",
         "SnapshotResolverStage",

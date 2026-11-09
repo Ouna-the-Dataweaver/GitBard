@@ -27,11 +27,6 @@
     }
   },
   "command": {
-    "oc_review": {
-      "description": "Review the current GitLab thread or merge request.",
-      "template": "Review the current GitLab thread or merge request.\n\n$ARGUMENTS",
-      "agent": "gitlab-review"
-    },
     "oc_deepreview": {
       "description": "Run preparation and deep evidence-driven review for the current GitLab thread or merge request.",
       "template": "Run preparation and deep evidence-driven review for the current GitLab thread or merge request.\n\n$ARGUMENTS",

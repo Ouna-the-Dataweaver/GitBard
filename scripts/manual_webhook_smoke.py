@@ -62,7 +62,7 @@ sample_note_payload = {
     },
     "object_attributes": {
         "id": 789,
-        "note": "/oc_ask",
+        "note": "/oc_deepreview",
         "noteable_type": "MergeRequest",
         "noteable_iid": 42,
     },

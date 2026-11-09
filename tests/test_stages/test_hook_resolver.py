@@ -8,7 +8,7 @@ def test_hook_resolver_detects_command():
     payload = {
         "object_kind": "note",
         "object_attributes": {
-            "note": "Please /oc_review this",
+            "note": "Please /oc_deepreview this",
             "noteable_type": "MergeRequest",
         },
         "project": {"id": 1},
@@ -22,7 +22,7 @@ def test_hook_resolver_detects_command():
         result = stage.execute(context)
 
     assert not result.should_stop
-    assert context.command == "oc_review"
+    assert context.command == "oc_deepreview"
 
 
 def test_hook_resolver_uses_preseeded_command(monkeypatch):
@@ -37,10 +37,10 @@ def test_hook_resolver_uses_preseeded_command(monkeypatch):
     }
     context = PipelineContext(
         webhook_payload=payload,
-        command="oc_review",
+        command="oc_deepreview",
         metadata={
             "trigger_pattern": "@nid-bugbard",
-            "display_trigger": "/oc_review",
+            "display_trigger": "/oc_deepreview",
         },
     )
     stage = HookResolverStage()
@@ -50,10 +50,10 @@ def test_hook_resolver_uses_preseeded_command(monkeypatch):
         result = stage.execute(context)
 
     assert not result.should_stop
-    assert context.command == "oc_review"
+    assert context.command == "oc_deepreview"
     assert context.metadata["note_body"] == "@nid-bugbard focus on auth changes"
     assert context.metadata["trigger_pattern"] == "@nid-bugbard"
-    assert context.metadata["display_trigger"] == "/oc_review"
+    assert context.metadata["display_trigger"] == "/oc_deepreview"
     mock_post.assert_called_once()
 
 

@@ -81,8 +81,8 @@ def test_admin_pipelines_endpoint_returns_seeded_data():
     response = client.get("/api/admin/pipelines")
     assert response.status_code == 200
     data = response.json()
-    assert len(data["pipelines"]) >= 2
-    assert any(item["id"] == "oc-review" for item in data["pipelines"])
+    assert len(data["pipelines"]) >= 1
+    assert not any(item["id"] == "oc-review" for item in data["pipelines"])
     assert any(item["id"] == "oc-deepreview" for item in data["pipelines"])
 
 
