@@ -1,0 +1,18 @@
+stages: [test]
+
+python:
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+  stage: test
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends git
+  script:
+    - uv sync --frozen --group dev
+    - uv run pytest tests/ -q
+
+frontend:
+  image: node:22-bookworm-slim
+  stage: test
+  script:
+    - cd ui
+    - npm ci --ignore-scripts --no-audit --no-fund
+    - npm run build
