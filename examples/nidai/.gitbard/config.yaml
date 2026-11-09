@@ -1,0 +1,10 @@
+version: 1
+instruction_files:
+  - .agents/skills/developing-with-regression/SKILL.md
+  - tests/README.md
+max_findings: 8
+validation_seconds: 180
+exclude:
+  - "**/node_modules/**"
+  - "**/*_pb2.py"
+  - "**/*_pb2_grpc.py"

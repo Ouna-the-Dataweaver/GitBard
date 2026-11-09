@@ -11,12 +11,6 @@ echo "=========================================="
 echo "GitLab AI Code Reviewer"
 echo "=========================================="
 
-# Check if virtual environment exists
-if [ ! -d ".venv" ]; then
-    echo "Creating virtual environment..."
-    uv venv
-fi
-
 # Check for .env file
 if [ ! -f ".env" ]; then
     echo "Warning: .env file not found!"
@@ -34,9 +28,8 @@ export HOST="${HOST:-0.0.0.0}"
 export PORT="${PORT:-8585}"
 
 # Check for required environment variables
-if [ -z "$GITLAB_PAT" ]; then
-    echo "Warning: GITLAB_PAT not set in .env!"
-    echo "Please add your GitLab Personal Access Token to .env"
+if [ -z "${GITBARD_GITLAB_TOKEN:-}${GITLAB_PAT:-}" ]; then
+    echo "Set GITBARD_GITLAB_TOKEN for /review (or GITLAB_PAT for the legacy reviewer)."
     exit 1
 fi
 
@@ -44,4 +37,5 @@ echo "Starting server on ${HOST}:${PORT}..."
 echo "Press Ctrl+C to stop"
 echo "=========================================="
 
-exec uv run uvicorn app:app --host "${HOST}" --port "${PORT}" --reload
+uv sync --frozen
+exec uv run --frozen uvicorn app:app --host "${HOST}" --port "${PORT}"
