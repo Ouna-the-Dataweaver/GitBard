@@ -217,6 +217,8 @@ def test_bot_identity_and_agent_environment_do_not_inherit_personal_connections(
     )
     assert bot.verify_identity()["username"] == "ais-bugbard"
     env = ReviewAgent(bot, tmp_path).environment(tmp_path, tmp_path, "detect", "Review")
+    assert "GITLAB_TOKEN" not in env
+    assert "GLAB_CONFIG_DIR" not in env
     assert "JIRA_TOKEN" not in env
     assert "jira" not in env["OPENCODE_CONFIG_CONTENT"]
     assert env["XDG_CONFIG_HOME"].startswith(str(tmp_path))
@@ -436,6 +438,10 @@ class FakeGitLab:
 
 
 class FakeAgent:
+    def select_scope(self, *, context, **kwargs):
+        from src.review.scope import ReviewScope, scope_input
+        return ReviewScope(rationale="No concrete expectations in fixture."), scope_input(context)
+
     def run(self, role, schema, **kwargs):
         if role == "detect":
             return candidate()
@@ -494,9 +500,10 @@ def test_full_review_retains_evidence_and_reports_actual_outcome(
     assert len([c for c in bot.calls if c[1] == "POST"]) == 1
     context = json.loads((directory / "context.json").read_text())
     assert context["policy"]["revision"] == base
-    assert any("Jira" in s for s in context["limitations"])
-    assert any("No CI pipeline" in s for s in context["limitations"])
-    assert any("specification" in s for s in context["limitations"])
+    assert not any("Jira" in s for s in context["limitations"])
+    assert not any("No CI pipeline" in s for s in context["limitations"])
+    assert any("No CI pipeline" in s for s in context["ci_limitations"])
+    assert any("linked issue" in s for s in context["reference_collection_notes"])
     if failure is None:
         assert run["report"]["superseded"]
         assert run["report"]["findings"][0]["title"] == "Division always fails"
@@ -830,6 +837,13 @@ def test_snapshot_guard_handles_existing_crlf_mismatch_but_detects_edits(reposit
     git(repo, "add", ".gitattributes")
     git(repo, "commit", "-qm", "normalization policy")
     head = git(repo, "rev-parse", "HEAD")
+    # The attributes change alone need not invalidate Git's cached worktree
+    # stat. Force a recheck without changing bytes or relying on clock timing.
+    file_stat = (repo / "windows.tsx").stat()
+    os.utime(
+        repo / "windows.tsx",
+        ns=(file_stat.st_atime_ns, file_stat.st_mtime_ns + 2_000_000_000),
+    )
     assert "windows.tsx" in git(repo, "diff", "--name-only", "HEAD")
     snapshot = ReviewService._workspace_snapshot(repo, head, env)
     ReviewService._assert_workspace(repo, head, env, snapshot)

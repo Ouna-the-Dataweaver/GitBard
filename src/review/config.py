@@ -23,10 +23,14 @@ class Check(StrictModel):
 
 def default_checks() -> list[Check]:
     directory = Path(__file__).resolve().parents[2] / "prompts" / "checks"
-    return [
-        parse_check(path.read_text(), str(path))
-        for path in sorted(directory.glob("*.md"))
-    ]
+    checks = []
+    for path in sorted(directory.glob("*.md")):
+        # Old workers load this file lazily. Leave their prompt intact until
+        # deployment; the new runtime explicitly opts into the scoped check.
+        if path.name == "spec-coverage.md":
+            path = directory.parent / "review-spec-coverage.md"
+        checks.append(parse_check(path.read_text(), str(path)))
+    return checks
 
 
 def parse_check(content: str, path: str) -> Check:

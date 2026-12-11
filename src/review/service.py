@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -12,14 +12,18 @@ from pathlib import Path
 
 from .agent import ReviewAgent
 from .config import load_policy, safe_path
+from .definition import StageSequence
 from .evidence import collect
+from .evidence_packet import write_evidence_packet
 from .gitlab import BotGitLab
+from .inspection import describe_pipeline
 from .models import Draft, Verification
 from .process import Cancelled, run_process
 from .report import reconcile, render
-from .store import RunStore, now
+from .scope import apply_scope
 from .security import redact_value
-
+from .settings import effective_settings
+from .store import RunStore, now
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +39,13 @@ class ReviewService:
         self.wake = threading.Event()
         self.thread = None
         self.lock = None
+        self.active_run_id = None
+        self.active_stage = None
 
     def start(self):
         import fcntl
 
+        logger.info("Review worker starting state_dir=%s", self.store.directory)
         self.lock = (self.store.directory / "worker.lock").open("a")
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -51,27 +58,46 @@ class ReviewService:
             target=self._worker, name="gitbard-review", daemon=True
         )
         self.thread.start()
+        logger.info("Review worker started thread_ident=%s", self.thread.ident)
 
     def stop(self):
+        logger.info("Review worker stop requested active_run=%s active_stage=%s", self.active_run_id, self.active_stage)
         self.stop_event.set()
         self.wake.set()
         if self.thread:
             self.thread.join(timeout=15)
         if self.lock and (not self.thread or not self.thread.is_alive()):
             self.lock.close()
+        if self.thread and self.thread.is_alive():
+            logger.error("Review worker did not stop within 15 seconds active_run=%s active_stage=%s", self.active_run_id, self.active_stage)
+        else:
+            logger.info("Review worker stopped")
 
     def submit(self, payload):
         if not os.getenv("GITBARD_GITLAB_TOKEN"):
             raise ValueError("/review requires GITBARD_GITLAB_TOKEN for ais-bugbard")
         run, created = self.store.enqueue(payload)
+        logger.info("Review request stored run_id=%s project=%s mr=%s created=%s", run["id"], run["project"], run["iid"], created)
         self.wake.set()
         return run, created
 
     def _worker(self):
+        try:
+            self._drain_queue()
+        except BaseException:
+            logger.critical("Review worker terminated unexpectedly active_run=%s active_stage=%s", self.active_run_id, self.active_stage, exc_info=True)
+            raise
+        finally:
+            logger.info("Review worker exiting stop_requested=%s active_run=%s", self.stop_event.is_set(), self.active_run_id)
+
+    def _drain_queue(self):
         while not self.stop_event.is_set():
             self.wake.clear()
             run = self.store.claim()
             if run:
+                self.active_run_id = run["id"]
+                started = time.monotonic()
+                logger.info("Review claimed run_id=%s project=%s mr=%s", run["id"], run["project"], run["iid"])
                 try:
                     self.execute(run)
                 except Exception:
@@ -83,6 +109,10 @@ class ReviewService:
                         status="failed",
                         error="Worker or artifact storage failed; inspect server logs",
                     )
+                finally:
+                    logger.info("Review execution finished run_id=%s elapsed_seconds=%.1f", run["id"], time.monotonic() - started)
+                    self.active_run_id = None
+                    self.active_stage = None
             else:
                 self.wake.wait(timeout=5)
 
@@ -91,12 +121,13 @@ class ReviewService:
         directory = self.store.directory / "runs" / run_id
         directory.mkdir(parents=True, mode=0o700)
         workspace = directory / "workspace"
-        deadline = time.monotonic() + int(
-            os.getenv("GITBARD_RUN_TIMEOUT_SECONDS", "2700")
-        )
+        run_timeout = int(os.getenv("GITBARD_RUN_TIMEOUT_SECONDS", "2700"))
+        deadline = time.monotonic() + run_timeout
         gitlab = None
         stages = []
         context = None
+        policy = None
+        sequence = StageSequence()
 
         def cancelled():
             if self.stop_event.is_set() or self.store.get(run_id)["cancelled"]:
@@ -150,16 +181,30 @@ class ReviewService:
                         f"{endpoint}/{note['id']}", method="PUT", data={"body": body}
                     )
 
-        def stage(name, fn, outcome):
+        def stage(stage_id, fn, outcome):
+            definition = sequence.take(stage_id)
+            self.active_stage = stage_id
+            stage_started = time.monotonic()
+            logger.info("Review stage starting run_id=%s stage=%s", run_id, stage_id)
             if cancelled():
                 raise Cancelled("Review cancelled")
             entry = {
-                "name": name,
+                "id": definition.id,
+                "name": definition.name,
                 "status": "running",
                 "started_at": now(),
                 "outcome": "",
             }
             stages.append(entry)
+            if definition.enabled(policy) is False:
+                entry.update(
+                    status="skipped",
+                    finished_at=now(),
+                    outcome="No preparation commands configured",
+                )
+                self.store.update(run_id, stages=stages)
+                logger.info("Review stage skipped run_id=%s stage=%s", run_id, stage_id)
+                return None
             self.store.update(run_id, stages=stages)
             if gitlab and run.get("identity_verified"):
                 try:
@@ -173,34 +218,46 @@ class ReviewService:
             value = fn()
             entry.update(status="completed", finished_at=now(), outcome=outcome)
             self.store.update(run_id, stages=stages)
+            logger.info("Review stage completed run_id=%s stage=%s elapsed_seconds=%.1f", run_id, stage_id, time.monotonic() - stage_started)
             return value
 
         try:
+            initial = describe_pipeline(env={})
+            initial["settings"] = {"run_timeout_seconds": run_timeout}
+            initial["notes"].append(
+                "Repository policy and agent settings have not yet been resolved for this run."
+            )
+            save("pipeline.json", initial)
             gitlab = self.gitlab_factory(self.store.directory, cancelled)
             stage(
-                "Verify bot identity",
+                "identity",
                 gitlab.verify_identity,
                 f"Authenticated as {gitlab.username}",
             )
             run["identity_verified"] = True
             context = stage(
-                "Collect GitLab evidence",
+                "evidence",
                 lambda: collect(gitlab, run["project"], run["iid"]),
                 "Pinned MR diff, discussions, linked issues and head CI",
             )
-            stage(
-                "Prepare pinned workspace",
-                lambda: gitlab.clone(
+
+            def workspace_and_snapshot():
+                gitlab.clone(
                     context["project"], context["refs"]["head"], run["iid"], workspace
-                ),
+                )
+                captured = self._workspace_snapshot(
+                    workspace, context["refs"]["head"], gitlab.env
+                )
+                save(
+                    "workspace_snapshot.json",
+                    {"head": context["refs"]["head"], "sha256": captured},
+                )
+                return captured
+
+            snapshot = stage(
+                "workspace",
+                workspace_and_snapshot,
                 context["refs"]["head"],
-            )
-            snapshot = self._workspace_snapshot(
-                workspace, context["refs"]["head"], gitlab.env
-            )
-            save(
-                "workspace_snapshot.json",
-                {"head": context["refs"]["head"], "sha256": snapshot},
             )
             paths = sorted(
                 {
@@ -209,59 +266,61 @@ class ReviewService:
                 }
             )
             policy = stage(
-                "Load repository policy",
+                "policy",
                 lambda: load_policy(workspace, context["refs"]["start"], paths),
                 f"Target revision {context['refs']['start']}",
             )
             context["policy"] = policy
-            if policy["config"]["preparation_commands"]:
+            policy["runtime"] = effective_settings(policy["config"])
+            policy["runtime"]["run_timeout_seconds"] = run_timeout
+            save("pipeline.json", describe_pipeline(policy, settings=policy["runtime"]))
 
-                def prepare():
-                    prep_deadline = time.monotonic() + min(
-                        policy["config"]["preparation_seconds"],
-                        int(os.getenv("GITBARD_PREPARATION_MAX_SECONDS", "600")),
+            def prepare():
+                prep_deadline = (
+                    time.monotonic() + policy["runtime"]["preparation_seconds"]
+                )
+                records = []
+                for command in policy["config"]["preparation_commands"]:
+                    result = run_process(
+                        command,
+                        cwd=workspace,
+                        env=gitlab.env,
+                        timeout=max(0.01, prep_deadline - time.monotonic()),
+                        max_bytes=2_000_000,
+                        cancelled=cancelled,
                     )
-                    records = []
-                    for command in policy["config"]["preparation_commands"]:
-                        result = run_process(
-                            command,
-                            cwd=workspace,
-                            env=gitlab.env,
-                            timeout=max(0.01, prep_deadline - time.monotonic()),
-                            max_bytes=2_000_000,
-                            cancelled=cancelled,
-                        )
-                        records.append(
-                            {
-                                "command": command,
-                                "returncode": result.returncode,
-                                "stdout": gitlab.redact(result.stdout),
-                                "stderr": gitlab.redact(result.stderr),
-                            }
-                        )
-                        if result.returncode:
-                            context["limitations"].append(
-                                "A configured preparation command failed; do not claim the test environment is ready."
-                            )
-                            break
-                    save("preparation.json", records)
-                    context["sources"].append(
+                    records.append(
                         {
-                            "id": "preparation",
-                            "kind": "local preparation results",
-                            "url": context["mr_url"],
-                            "data": records,
+                            "command": command,
+                            "returncode": result.returncode,
+                            "stdout": gitlab.redact(result.stdout),
+                            "stderr": gitlab.redact(result.stderr),
                         }
                     )
-
-                stage(
-                    "Prepare test environment",
-                    prepare,
-                    "See preparation evidence for command outcomes",
+                    if result.returncode:
+                        context["limitations"].append(
+                            "A configured preparation command failed; do not claim the test environment is ready."
+                        )
+                        break
+                save("preparation.json", records)
+                context["sources"].append(
+                    {
+                        "id": "preparation",
+                        "kind": "local preparation results",
+                        "url": context["mr_url"],
+                        "data": records,
+                    }
                 )
+
                 self._assert_workspace(
                     workspace, context["refs"]["head"], gitlab.env, snapshot
                 )
+
+            stage(
+                "prepare",
+                prepare,
+                "See preparation evidence for command outcomes",
+            )
             if (workspace / ".gitmodules").exists():
                 context["limitations"].append(
                     "Submodules are not initialized automatically; review covers the root repository and submodule pointer changes."
@@ -286,67 +345,92 @@ class ReviewService:
                 raise ValueError(
                     "Collected review context exceeds 2 MB; retained for inspection. Narrow the MR or repository scope"
                 )
+            write_evidence_packet(directory, redact_value(context, gitlab.redact))
             agent = self.agent_factory(gitlab, self.store.directory, cancelled)
             request = run["payload"]["object_attributes"]["note"]
-            draft = stage(
-                "Investigate changes",
-                lambda: agent.run(
-                    "detect",
-                    Draft,
+
+            def select_scope():
+                scope, supplied = agent.select_scope(
+                    context=redact_value(context, gitlab.redact), policy=policy,
+                    workspace=workspace, run_dir=directory,
+                )
+                selected = apply_scope(policy, scope, supplied)
+                save("scope.json", selected)
+                save("context.json", context)
+                save("policy.json", policy)
+                save("pipeline.json", describe_pipeline(policy, settings=policy["runtime"]))
+                write_evidence_packet(directory, redact_value(context, gitlab.redact))
+                return selected
+
+            stage("scope", select_scope, "Review route and grounded expectations recorded in scope.json")
+
+            def investigate(role, schema, artifact):
+                result = agent.run(
+                    role,
+                    schema,
                     workspace=workspace,
                     run_dir=directory,
                     policy=policy,
                     request=request,
-                ),
+                )
+                self._assert_workspace(
+                    workspace, context["refs"]["head"], gitlab.env, snapshot
+                )
+                save(artifact, result.model_dump())
+                return result
+
+            draft = stage(
+                "detect",
+                lambda: investigate("detect", Draft, "draft.json"),
                 "Candidate findings and evidence checks collected",
             )
-            self._assert_workspace(
-                workspace, context["refs"]["head"], gitlab.env, snapshot
-            )
-            save("draft.json", draft.model_dump())
             verification = stage(
-                "Verify findings and checks",
-                lambda: agent.run(
-                    "verify",
-                    Verification,
-                    workspace=workspace,
-                    run_dir=directory,
-                    policy=policy,
-                    request=request,
-                ),
+                "verify",
+                lambda: investigate("verify", Verification, "verification.json"),
                 "Independent verification completed",
             )
-            self._assert_workspace(
-                workspace, context["refs"]["head"], gitlab.env, snapshot
+
+            def reconcile_and_check_head():
+                report = reconcile(draft, verification, context, workspace)
+                current = gitlab.request(
+                    f"projects/{run['project']}/merge_requests/{run['iid']}"
+                )
+                report["superseded"] = (
+                    current.get("sha")
+                    or (current.get("diff_refs") or {}).get("head_sha")
+                ) != context["refs"]["head"]
+                report["models"] = {}
+                for role in ("detect", "verify"):
+                    metadata_path = directory / f"{role}.metadata.json"
+                    if metadata_path.exists():
+                        metadata = json.loads(metadata_path.read_text())
+                        report["models"][role] = metadata["model"]
+                        notice = metadata.get("step_recovery", {}).get("notice")
+                        if notice and notice not in report["limitations"]:
+                            report["limitations"].append(notice)
+                report = redact_value(report, gitlab.redact)
+                return report
+
+            report = stage(
+                "reconcile",
+                reconcile_and_check_head,
+                "Verified results reconciled; MR head checked",
             )
-            save("verification.json", verification.model_dump())
-            report = reconcile(draft, verification, context, workspace)
-            current = gitlab.request(
-                f"projects/{run['project']}/merge_requests/{run['iid']}"
-            )
-            report["superseded"] = (
-                current.get("sha") or (current.get("diff_refs") or {}).get("head_sha")
-            ) != context["refs"]["head"]
-            report["models"] = {}
-            for role in ("detect", "verify"):
-                metadata_path = directory / f"{role}.metadata.json"
-                if metadata_path.exists():
-                    report["models"][role] = json.loads(metadata_path.read_text())[
-                        "model"
-                    ]
-            report = redact_value(report, gitlab.redact)
             self.store.update(run_id, report=report, status="publishing")
             save("report.json", report)
             stage(
-                "Publish review",
+                "publish",
                 lambda: publish(report),
                 "Structured review published to GitLab",
             )
             # Expose terminal success only after the final remote write. Otherwise
             # callers can stop the worker while its last publication is in flight.
             publish(report, final=True)
+            sequence.finish()
             self.store.update(run_id, status="completed", stages=stages)
+            logger.info("Review completed run_id=%s", run_id)
         except Exception as exc:
+            logger.exception("Review execution failed run_id=%s active_stage=%s", run_id, self.active_stage)
             message = gitlab.redact(str(exc)) if gitlab else str(exc)
             status = "cancelled" if isinstance(exc, Cancelled) else "failed"
             if self.stop_event.is_set():
@@ -370,7 +454,7 @@ class ReviewService:
                     gitlab.cancelled = lambda: False
                     publish()
                 except Exception:
-                    logger.warning("Could not publish failure for review %s", run_id)
+                    logger.exception("Could not publish failure for review %s", run_id)
             logger.warning("Review %s ended with status %s", run_id, status)
         finally:
             shutil.rmtree(workspace, ignore_errors=True)

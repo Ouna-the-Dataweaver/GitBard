@@ -38,4 +38,6 @@ echo "Press Ctrl+C to stop"
 echo "=========================================="
 
 uv sync --frozen
-exec uv run --frozen uvicorn app:app --host "${HOST}" --port "${PORT}"
+export PYTHONUNBUFFERED=1
+echo "Persistent diagnostics: ${GITBARD_STATE_DIR:-$SCRIPT_DIR/.gitbard-data}/{service,launcher,console,crash}.log"
+exec .venv/bin/python -u -m src.server

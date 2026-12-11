@@ -47,6 +47,10 @@ ERROR_TYPE_PATTERN = re.compile(r'"type"\s*:\s*"(?P<value>(?:\\.|[^"\\])*)"')
 ERROR_NAME_PATTERN = re.compile(r'"name"\s*:\s*"(?P<value>(?:\\.|[^"\\])*)"')
 ERROR_MESSAGE_PATTERN = re.compile(r'"message"\s*:\s*"(?P<value>(?:\\.|[^"\\])*)"')
 ERROR_VALUE_PATTERN = re.compile(r'\berror\.error="(?P<value>(?:\\.|[^"\\])*)"')
+STRUCTURED_LOG_LEVEL_PATTERN = re.compile(r"^timestamp=\S+ level=([A-Z]+)\b")
+STRUCTURED_LOG_DETAIL_PATTERN = re.compile(
+    r'\b(?P<field>cause|message)="(?P<value>(?:\\.|[^"\\])*)"'
+)
 
 
 @dataclass(frozen=True)
@@ -282,8 +286,18 @@ def summarize_opencode_error(stderr: str) -> str:
     """Return a compact, publishable summary of noisy OpenCode debug stderr."""
 
     summaries = []
-    for line in stderr.splitlines():
-        if not _is_publishable_error_line(line):
+    plain_lines = []
+    for raw_line in stderr.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        level_match = STRUCTURED_LOG_LEVEL_PATTERN.match(line)
+        if level_match is not None:
+            if level_match.group(1) not in {"ERROR", "FATAL"}:
+                continue
+        elif not _is_publishable_error_line(line):
+            plain_lines.append(line)
             continue
 
         summary = summarize_opencode_error_line(line)
@@ -293,9 +307,7 @@ def summarize_opencode_error(stderr: str) -> str:
             break
 
     if not summaries:
-        summaries = [line.strip() for line in stderr.splitlines() if line.strip()][
-            -MAX_OPENCODE_ERROR_LINES:
-        ]
+        summaries = plain_lines[-MAX_OPENCODE_ERROR_LINES:]
 
     summary = "\n".join(summaries).strip()
     if not summary:
@@ -343,8 +355,16 @@ def summarize_opencode_error_line(line: str) -> str:
         if error_message:
             fields.setdefault("message", error_message)
 
+    log_details = {
+        match.group("field"): _unescape_log_value(match.group("value"))
+        for match in STRUCTURED_LOG_DETAIL_PATTERN.finditer(line)
+    }
+    if not fields.get("message") and (cause := log_details.get("cause")):
+        return _compact_plain_error_line(cause.partition("\n")[0])
+
     if not fields:
-        return _compact_plain_error_line(line)
+        message = log_details.get("message") or line
+        return _compact_plain_error_line(message.partition("\n")[0])
 
     parts = []
     for key in (

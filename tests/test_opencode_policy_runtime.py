@@ -10,6 +10,7 @@ import pytest
 
 from src.review.agent import ReviewAgent
 from src.review.config import load_policy
+from src.review.evidence_packet import write_evidence_packet
 from src.review.gitlab import BotGitLab
 from src.review.models import Draft
 from tests.test_review import git
@@ -20,8 +21,9 @@ from tests.test_review import repository as repository
     os.getenv("GITBARD_TEST_OPENCODE") != "1" or not shutil.which("opencode"),
     reason="Set GITBARD_TEST_OPENCODE=1 with OpenCode installed for the local-provider runtime check",
 )
+@pytest.mark.parametrize("mode", ["review", "format", "step-recovery", "blocked-shell"])
 def test_installed_runtime_cannot_auto_load_proposed_nested_policy(
-    repository, tmp_path, monkeypatch
+    repository, tmp_path, monkeypatch, mode
 ):
     repo, _, _ = repository
     (repo / "src").mkdir()
@@ -38,9 +40,31 @@ def test_installed_runtime_cannot_auto_load_proposed_nested_policy(
     policy = load_policy(repo, base, ["src/code.py"])
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    (artifacts / "context.json").write_text(
-        json.dumps({"policy": policy, "changes": [], "sources": []})
-    )
+    context = {
+        "policy": policy, "changes": [], "refs": {"head": git(repo, "rev-parse", "HEAD")},
+        "mr_url": "https://gitlab.example.invalid/mr/1", "limitations": [],
+        "sources": [{"id": "issue-1", "kind": "specification", "url": "issue/1",
+                     "data": {"description": "Complete specification. SPEC_END_SENTINEL"}}],
+    }
+    (artifacts / "context.json").write_text(json.dumps(context))
+    write_evidence_packet(artifacts, context)
+    index = json.loads((artifacts / "evidence/index.json").read_text())
+    trusted = next(i for i in index["policy"]["instructions"] if i["path"] == "src/AGENTS.md")
+    commands = [
+        {"area": "evidence", "path": "evidence/index.json"},
+        {"area": "evidence", "path": trusted["file"]},
+        {"area": "evidence", "path": index["sources"][0]["file"]},
+        {"area": "repo", "path": "src/code.py"},
+    ]
+    if mode == "step-recovery":
+        # The fixture deliberately calls a tool on the final turn, when OpenCode
+        # refuses execution. Retry that read after continuation resets the cap.
+        commands.insert(2, commands[1])
+    forbidden_marker = tmp_path / "shell-must-not-run"
+    if mode == "blocked-shell":
+        # Force a tool call that was not offered by the runtime. It must never
+        # execute, even when a provider/model attempts to bypass the tool list.
+        commands = [{"command": f"touch {forbidden_marker}"}]
     requests = []
     calls = []
 
@@ -52,10 +76,8 @@ def test_installed_runtime_cannot_auto_load_proposed_nested_policy(
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(data)
             names = [t.get("function", {}).get("name") for t in data.get("tools", [])]
-            if "shell" in names and len(calls) < 2:
-                command = (
-                    f"cat {artifacts}/context.json" if not calls else "cat src/code.py"
-                )
+            if ("gitbard_read" in names or mode == "blocked-shell") and len(calls) < len(commands):
+                command = commands[len(calls)]
                 call_id = "call_" + str(len(calls))
                 calls.append(command)
                 delta = {
@@ -66,8 +88,8 @@ def test_installed_runtime_cannot_auto_load_proposed_nested_policy(
                             "id": call_id,
                             "type": "function",
                             "function": {
-                                "name": "shell",
-                                "arguments": json.dumps({"command": command}),
+                                "name": "shell" if mode == "blocked-shell" else "gitbard_read",
+                                "arguments": json.dumps(command),
                             },
                         }
                     ],
@@ -111,6 +133,8 @@ def test_installed_runtime_cannot_auto_load_proposed_nested_policy(
     monkeypatch.setenv("GITBARD_REVIEW_MODEL", "gitbard-local/test")
     monkeypatch.setenv("OPENCODE_COMMAND", "opencode")
     monkeypatch.setenv("GITBARD_AGENT_TIMEOUT_SECONDS", "60")
+    if mode == "step-recovery":
+        monkeypatch.setenv("GITBARD_REVIEW_MAX_STEPS", "2")
     agent = ReviewAgent(BotGitLab(tmp_path / "state"), tmp_path / "state")
     original_environment = agent.environment
 
@@ -137,28 +161,66 @@ def test_installed_runtime_cannot_auto_load_proposed_nested_policy(
 
     monkeypatch.setattr(agent, "environment", environment)
     try:
-        result = agent.run(
-            "detect",
-            Draft,
-            workspace=repo,
-            run_dir=artifacts,
-            policy=policy,
-            request="Read context.json, then src/code.py, using shell commands. Return the requested JSON.",
-        )
+        if mode == "format":
+            result = agent.recover_format(
+                "detect", '{"summary": "Probe complete"', Draft,
+                workspace=repo, run_dir=artifacts, model="gitbard-local/test", timeout=60,
+            )
+        else:
+            result = agent.run(
+                "detect",
+                Draft,
+                workspace=repo,
+                run_dir=artifacts,
+                policy=policy,
+                request="Read the evidence index, pinned nested instruction, full issue, and src/code.py using gitbard_read. Return the requested JSON.",
+            )
+    except (RuntimeError, ValueError):
+        if mode != "blocked-shell":
+            raise
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+    if mode == "blocked-shell":
+        assert calls == commands
+        assert not forbidden_marker.exists()
+        assert all("shell" not in [t.get("function", {}).get("name") for t in r.get("tools", [])] for r in requests)
+        return
     assert result.summary == "Probe complete"
-    assert len(calls) == 2, (
-        "The runtime must execute actual shell reads, not just finish without tools"
+    if mode == "format":
+        assert not calls
+        names = {t.get("function", {}).get("name") for r in requests for t in r.get("tools", [])}
+        # This installed runtime advertises its built-in skill tool even with
+        # tools disabled and explicit permission denial. No executable review
+        # tools may be exposed, and recover_format rejects any tool-use event.
+        assert requests and names <= {"skill"}, names
+        return
+    assert calls == commands, (
+        "The runtime must execute actual scoped reads, not just finish without tools"
     )
     main = [r for r in requests if r.get("tools")]
     assert main
+    assert {t.get("function", {}).get("name") for r in main for t in r["tools"]} <= {"gitbard_read", "gitbard_search", "gitbard_files", "skill"}
     assert all(
-        "read" not in [t.get("function", {}).get("name") for t in r["tools"]]
+        not ({"read", "shell", "bash", "webfetch", "websearch", "execute"} & {t.get("function", {}).get("name") for t in r["tools"]})
         for r in main
     )
     messages = json.dumps([r.get("messages", []) for r in requests])
     assert "TARGET_POLICY_SENTINEL" in messages
+    assert "SPEC_END_SENTINEL" in messages
     assert "PROPOSED_POLICY_MUST_NOT_LOAD" not in messages
+    if mode == "step-recovery":
+        metadata = json.loads((artifacts / "detect.metadata.json").read_text())
+        assert metadata["step_recovery"]["initial_turns"] == 2
+        assert metadata["step_recovery"]["status"] == "returned"
+        assert metadata["step_recovery"]["recovery_turns"] > 1
+        initial = (artifacts / "detect-initial.events.jsonl").read_text()
+        recovery = (artifacts / "detect-recovery.events.jsonl").read_text()
+        from src.review.agent import turn_usage
+        assert turn_usage(initial)[1] == turn_usage(recovery)[1]
+        assert "recovery continuation" in " ".join(result.limitations)
+        resumed = [r for r in main if "Continue the detect pass at the same pinned revision" in json.dumps(r.get("messages", []))]
+        assert resumed
+        assert "source-000.json" in json.dumps(resumed[0]["messages"])
+        assert "Tools are disabled after the maximum agent steps" in json.dumps(resumed[0]["messages"])

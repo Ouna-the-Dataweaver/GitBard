@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from src.diagnostics import RuntimeDiagnostics, configure_logging, state_directory
 from src.gitlab_api import (
     is_self_authored_note,
 )
@@ -27,13 +28,33 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app):
-    reviews = ReviewService(Path(os.getenv("GITBARD_STATE_DIR", str(Path(__file__).resolve().parent / ".gitbard-data"))))
-    app.state.reviews = reviews
-    reviews.start()
+    directory = state_directory()
+    configure_logging(directory)
+    logger.info("Application startup requested state_dir=%s", directory)
+    diagnostics = None
+    reviews = None
     try:
+        reviews = ReviewService(directory)
+        app.state.reviews = reviews
+        diagnostics = RuntimeDiagnostics(directory, reviews)
+        diagnostics.start()
+        reviews.start()
+        logger.info("Application startup complete worker_alive=%s", reviews.thread.is_alive())
         yield
+    except BaseException:
+        logger.exception("Application lifespan failed")
+        raise
     finally:
-        reviews.stop()
+        logger.warning("Application shutdown beginning")
+        try:
+            if reviews:
+                reviews.stop()
+                if diagnostics and reviews.thread and reviews.thread.is_alive():
+                    diagnostics.dump_threads("Review worker still alive after shutdown timeout")
+        finally:
+            if diagnostics:
+                await diagnostics.stop()
+            logger.info("Application shutdown complete")
 
 
 app = FastAPI(

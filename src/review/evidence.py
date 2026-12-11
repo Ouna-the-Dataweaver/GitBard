@@ -7,7 +7,6 @@ from urllib.parse import urlsplit
 from .gitlab import BotGitLab, project_key
 from .process import Cancelled
 
-
 SHA = re.compile(r"^[a-f0-9]{40,64}$")
 
 
@@ -20,6 +19,8 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
     if not head or not SHA.fullmatch(head):
         raise ValueError("GitLab has not provided a reviewable head revision")
     limitations: list[str] = []
+    ci_limitations: list[str] = []
+    reference_notes: list[str] = []
     versions = gitlab.pages(f"{mr_root}/versions", limitations)
     version = next((v for v in versions if v.get("head_commit_sha") == head), None)
     if not version:
@@ -63,10 +64,11 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
         }
     ]
 
-    def optional(endpoint, source_id, kind, *, pages=False, url=None):
+    def optional(endpoint, source_id, kind, *, pages=False, url=None, ci=False, reference=False):
+        notes = reference_notes if reference else ci_limitations if ci else limitations
         try:
             data = (
-                gitlab.pages(endpoint, limitations)
+                gitlab.pages(endpoint, notes)
                 if pages
                 else gitlab.request(endpoint)
             )
@@ -82,7 +84,7 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
         except Cancelled:
             raise
         except (RuntimeError, ValueError, TimeoutError) as exc:
-            limitations.append(
+            notes.append(
                 f"Could not collect {kind}: {gitlab.redact(str(exc))[:500]}"
             )
             return None
@@ -107,6 +109,7 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
             "linked-issues",
             "linked issue references",
             pages=True,
+            reference=True,
         )
         or []
     )
@@ -139,26 +142,22 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
         if parsed.netloc == gitlab.host and match:
             issue_refs.add((match[1], int(match[2])))
     if len(issue_refs) > 15:
-        limitations.append("Linked issue collection capped at 15 issues.")
+        reference_notes.append("Linked issue collection capped at 15 issues.")
     for index, (issue_project, issue_iid) in enumerate(sorted(issue_refs)[:15], 1):
         endpoint = f"projects/{project_key(issue_project)}/issues/{issue_iid}"
-        issue = optional(endpoint, f"issue-{index}", "specification")
+        issue = optional(endpoint, f"issue-{index}", "linked issue", reference=True)
         if issue:
             sources[-1]["url"] = issue.get("web_url", mr["web_url"])
             optional(
                 f"{endpoint}/notes",
                 f"issue-{index}-notes",
-                "specification discussion",
+                "linked issue discussion",
                 pages=True,
                 url=issue.get("web_url"),
+                reference=True,
             )
-    jira_keys = sorted(set(re.findall(r"\b[A-Z][A-Z0-9]+-\d+\b", text)))
-    if jira_keys:
-        limitations.append(
-            f"Jira is disabled for ais-bugbard. Possible Jira references not retrieved: {', '.join(jira_keys[:20])}."
-        )
     pipelines = (
-        optional(f"{mr_root}/pipelines", "pipelines", "MR pipelines", pages=True) or []
+        optional(f"{mr_root}/pipelines", "pipelines", "MR pipelines", pages=True, ci=True) or []
     )
     matching = sorted(
         [p for p in pipelines if p.get("sha") == head],
@@ -168,22 +167,24 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
     if matching:
         pipeline = matching[0]
         pipeline_root = f"projects/{pipeline.get('project_id') or project_id}/pipelines/{pipeline['id']}"
-        optional(pipeline_root, "ci", "head CI pipeline", url=pipeline.get("web_url"))
+        optional(pipeline_root, "ci", "head CI pipeline", url=pipeline.get("web_url"), ci=True)
         optional(
             f"{pipeline_root}/jobs?include_retried=false",
             "ci-jobs",
             "head CI jobs",
             pages=True,
             url=pipeline.get("web_url"),
+            ci=True,
         )
         optional(
             f"{pipeline_root}/test_report_summary",
             "ci-tests",
             "head CI test report",
             url=pipeline.get("web_url"),
+            ci=True,
         )
     else:
-        limitations.append(
+        ci_limitations.append(
             "No CI pipeline was found for the exact reviewed head SHA; green CI on another revision is not evidence."
         )
     for change in changes:
@@ -201,5 +202,8 @@ def collect(gitlab: BotGitLab, project_id: int, iid: int) -> dict:
         "changes": changes,
         "sources": sources,
         "limitations": limitations,
+        "ci_limitations": ci_limitations,
+        "reference_collection_notes": reference_notes,
         "jira": "disabled",
+        "external_context": "Collected GitLab MR and directly linked issues only; external links are not fetched.",
     }

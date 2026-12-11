@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import os
 from pathlib import Path
 from urllib.parse import quote
@@ -9,8 +10,8 @@ from .config import safe_path
 from .models import CheckResult, Draft, Verification
 from .process import run_process
 
-
 SEVERITY = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+logger = logging.getLogger(__name__)
 
 
 def change_walkthrough(changes: list[dict]) -> list[str]:
@@ -203,11 +204,43 @@ def reconcile(
             f"Findings capped at {cap}; additional verified candidates are retained in artifacts."
         )
     enabled = {check["id"]: check for check in context["policy"]["checks"]}
-    check_results = {check.id: check for check in verification.checks}
-    if len(check_results) != len(verification.checks) or set(check_results) - set(
-        enabled
-    ):
-        raise ValueError("Verifier returned duplicate or unknown policy checks")
+    check_results = {}
+    duplicate_checks = set()
+    unknown_checks = set()
+    for check in verification.checks:
+        if (
+            check.id == "spec-coverage"
+            and check.id not in enabled
+            and context["policy"].get("review_scope", {}).get("mode") == "without_spec"
+        ):
+            # The route owns applicability. A model must not reopen the omitted
+            # spec check or replace it with a warning about a disabled check.
+            continue
+        if check.id not in enabled:
+            unknown_checks.add(check.id)
+        elif check.id in check_results:
+            duplicate_checks.add(check.id)
+        else:
+            check_results[check.id] = check
+    # A malformed coverage result must not discard independently verified
+    # findings. Never choose an arbitrary duplicate or infer an unknown ID's
+    # intended policy check: only the affected coverage remains unverified.
+    for check_id in sorted(duplicate_checks):
+        check_results[check_id] = CheckResult(
+            id=check_id,
+            status="UNVERIFIED",
+            explanation="Verifier returned multiple results for this check; no single result could be established. Original results are retained in verification.json.",
+        )
+        limitations.append(
+            f"Verifier returned duplicate results for policy check {check_id}; this check remains UNVERIFIED."
+        )
+        logger.warning("Duplicate verifier policy check id=%s; marking UNVERIFIED", check_id)
+    if unknown_checks:
+        ids = ", ".join(repr(check_id[:200]) for check_id in sorted(unknown_checks))
+        limitations.append(
+            f"Verifier returned unknown or disabled policy check IDs ({ids}); these extra results were ignored. Original results are retained in verification.json."
+        )
+        logger.warning("Ignoring unknown or disabled verifier policy checks ids=%s", ids)
     checks = []
     for check_id, definition in enabled.items():
         result = check_results.get(check_id) or CheckResult(
@@ -236,11 +269,8 @@ def reconcile(
         else "No verified code findings in the reviewed scope."
     )
     failed = sum(check["status"] == "FAIL" for check in checks)
-    unverified = sum(check["status"] == "UNVERIFIED" for check in checks)
     if failed:
         summary += f" {failed} policy check{'s' if failed != 1 else ''} failed."
-    if unverified:
-        summary += f" {unverified} policy check{'s' if unverified != 1 else ''} remain unverified."
     return {
         "summary": summary,
         "walkthrough": change_walkthrough(scoped_changes),
@@ -299,26 +329,45 @@ def render(run: dict, report: dict | None = None) -> str:
                 f"[{clean(finding['path'])}:{finding['line']}]({url}){side_label}",
                 clean(finding["explanation"]),
                 f"**Suggested fix:** {clean(finding['recommendation'])}",
+                "",
+                "<details>",
+                "<summary>Verification evidence</summary>",
+                "",
             ]
             for item in finding["verification"]["evidence"]:
                 lines.append(
                     f"- Evidence `{clean(item['source'])}`: {clean(item['detail'])}"
                 )
+            lines += ["", "</details>"]
+        attention = [c for c in report["checks"] if c["status"] == "FAIL"]
+        other = [c for c in report["checks"] if c["status"] != "FAIL"]
         lines += [
             "",
             "### Requirements and policy",
-            "",
-            "| Check | Status | Priority |",
-            "|---|---|---|",
         ]
-        for check in report["checks"]:
-            lines.append(
-                f"| {clean(check['title']).replace('|', '/')} | {check['status']} | {check['severity']} |"
-            )
-        for check in report["checks"]:
-            lines += ["", f"**{clean(check['title'])}:** {clean(check['explanation'])}"]
-            for item in check["evidence"]:
-                lines.append(f"- `{clean(item['source'])}`: {clean(item['detail'])}")
+
+        def render_checks(checks):
+            lines.extend(["", "| Check | Status | Priority |", "|---|---|---|"])
+            for check in checks:
+                lines.append(
+                    f"| {clean(check['title']).replace('|', '/')} | {check['status']} | {check['severity']} |"
+                )
+            for check in checks:
+                lines.extend(["", f"**{clean(check['title'])}:** {clean(check['explanation'])}"])
+                if check["evidence"]:
+                    lines.extend(["", "<details>", "<summary>Check evidence</summary>", ""])
+                    for item in check["evidence"]:
+                        lines.append(f"- `{clean(item['source'])}`: {clean(item['detail'])}")
+                    lines.extend(["", "</details>"])
+
+        if attention:
+            render_checks(attention)
+        else:
+            lines += ["", "No demonstrated policy violations."]
+        if other:
+            lines += ["", "<details>", "<summary>Other checks and review coverage</summary>"]
+            render_checks(other)
+            lines += ["", "</details>"]
         if report["limitations"]:
             lines += [
                 "",

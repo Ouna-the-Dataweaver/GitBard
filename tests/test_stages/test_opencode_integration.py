@@ -2,7 +2,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from src.pipelines.base import PipelineContext
+from src.pipelines.base import Pipeline, PipelineContext
+from src.pipelines.stages.note_updater import NoteUpdaterStage
 from src.pipelines.stages.opencode_integration import (
     BaseOpencodeStage,
     OpencodeErrorDetector,
@@ -371,6 +372,63 @@ def test_opencode_integration_reports_summarized_failure(monkeypatch, tmp_path):
     assert "type=rate_limit_error" in error_text
     assert "secret prompt" not in error_text
     assert "requestBody" not in error_text
+
+
+def test_opencode_review_publishes_quota_error_from_shutdown_logs(monkeypatch, tmp_path):
+    quota_error = (
+        "AI.Error: Usage limit reached for 5 hour. "
+        "Your limit will reset at 2026-12-10 20:35:24"
+    )
+    stderr = (
+        'timestamp=2026-12-10T09:58:04.509Z level=ERROR run=abc '
+        f'message="Failed to drain Session" cause="{quota_error}\\n    at internal.js:1"\n'
+        'timestamp=2026-12-10T09:58:04.542Z level=INFO run=abc '
+        'message="shutdown started" signal=SIGTERM\n'
+    ) + (
+        'timestamp=2026-12-10T09:58:06.708Z level=INFO run=abc '
+        'message="watcher stopped" path=/private/config\n'
+    ) * 9
+    _patch_opencode_stream(
+        monkeypatch, lambda *args: MagicMock(returncode=1, stdout="", stderr=stderr)
+    )
+    monkeypatch.setenv("GITBARD_PROGRESS_NOTES", "0")
+    update_note = MagicMock(return_value={"id": 99})
+    monkeypatch.setattr("src.pipelines.stages.note_updater.update_gitlab_note", update_note)
+    context = PipelineContext(
+        webhook_payload={
+            "project": {"id": 1},
+            "object_attributes": {"noteable_type": "MergeRequest", "noteable_iid": 7},
+        },
+        command="oc_deepreview",
+        local_context_path=str(tmp_path),
+        gitlab_note_id=99,
+        metadata={"noteable_type": "MergeRequest"},
+    )
+    pipeline = Pipeline("oc_deepreview", [OpencodeIntegrationStage(), NoteUpdaterStage()])
+
+    result = pipeline.execute(context)
+
+    assert not result.success
+    update_note.assert_called_once()
+    assert update_note.call_args.args[4] == (
+        f"❌ **OpenCode Error**\n\nPipeline failed: opencode run failed: {quota_error}"
+    )
+
+
+def test_opencode_error_summary_ignores_watcher_logs_in_fallback():
+    watcher_log = (
+        'timestamp=2026-12-10T09:58:06.708Z level=INFO run=abc '
+        'message="watcher stopped" path=/private/config'
+    )
+
+    assert summarize_opencode_error(watcher_log) == "Unknown opencode error"
+    assert summarize_opencode_error(f"Error: invalid configuration\n{watcher_log}") == (
+        "Error: invalid configuration"
+    )
+    assert summarize_opencode_error(
+        'timestamp=2026-12-10T09:58:04.509Z level=ERROR run=abc '
+        f'message="Could not start the server"\n{watcher_log}'
+    ) == "Could not start the server"
 
 
 def test_opencode_streaming_writes_live_logs(monkeypatch, tmp_path):
